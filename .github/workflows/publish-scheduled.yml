@@ -1,0 +1,70 @@
+# Publishes a DRAFT release that release.ps1 -Draft already built and signed on the developer machine.
+# No key and no signing here: this only flips draft -> published and checks what shops will download.
+name: Publish scheduled release
+
+on:
+  schedule:
+    - cron: '0 7 14 12 *'   # 2026-12-14 07:00 UTC = 10:00 Baghdad (GitHub may start it some minutes late)
+  workflow_dispatch:         # manual run: publishes now, date guard skipped
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-scheduled
+  cancel-in-progress: false
+
+env:
+  VERSION: '1.0.8'          # tag v<VERSION>
+  NOT_BEFORE: '2026-12-14'        # scheduled runs before this date (UTC) do nothing
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard (date, draft state)
+        id: guard
+        run: |
+          set -euo pipefail
+          today=$(date -u +%F)
+          if [ "${{ github.event_name }}" = "schedule" ] && [[ "$today" < "$NOT_BEFORE" ]]; then
+            echo "Today is $today, before $NOT_BEFORE: nothing to do."
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          state=$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          case "$state" in
+            true)  echo "v$VERSION is a draft: publishing."; echo "go=true" >> "$GITHUB_OUTPUT" ;;
+            false) echo "v$VERSION is already published: nothing to do."; echo "go=false" >> "$GITHUB_OUTPUT" ;;
+            *)     echo "::error::Release v$VERSION not found (deleted or never uploaded)"; exit 1 ;;
+          esac
+
+      - name: Check the draft has its files
+        if: steps.guard.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          assets=$(gh release view "v$VERSION" --json assets --jq '.assets[].name')
+          echo "$assets"
+          for f in latest.json "sanduq-$VERSION.zip" "Sanduq-Setup-$VERSION.exe"; do
+            grep -qx "$f" <<< "$assets" || { echo "::error::Draft is missing $f"; exit 1; }
+          done
+          v=$(gh release download "v$VERSION" --pattern latest.json --output - | jq -r .version)
+          [ "$v" = "$VERSION" ] || { echo "::error::Draft latest.json says $v, expected $VERSION"; exit 1; }
+
+      - name: Publish
+        if: steps.guard.outputs.go == 'true'
+        run: gh release edit "v$VERSION" --draft=false --latest
+
+      - name: Verify what shops download
+        if: steps.guard.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GH_REPO/releases/latest/download/latest.json"
+          for i in $(seq 1 10); do
+            v=$(curl -fsSL -H 'Cache-Control: no-cache' "$url" | jq -r .version || true)
+            echo "Attempt $i: latest.json version = $v"
+            [ "$v" = "$VERSION" ] && { echo "Live: $VERSION"; exit 0; }
+            sleep 30
+          done
+          echo "::error::$url still says $v, expected $VERSION"; exit 1
